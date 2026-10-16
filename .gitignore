@@ -4,6 +4,8 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 *.egg-info/
+.cargo/
+rust-downloader/target/
 .venv/
 venv/
 env/
@@ -38,5 +40,9 @@ logs/
 
 # Runtime status and local data
 *_download_status.csv
+download_status*.csv
+pipeline_summary.json
+region_estimate.generated.csv
+tiles_manifest.json
 data/
 configs/*.local.json

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import base64
 import json
 import os
 import shutil
@@ -25,8 +26,30 @@ def _run_temp_arcgis_script(arcgis_python: Path, source: str, args: list[str], p
     fd, script_path = tempfile.mkstemp(prefix=prefix, suffix=".py")
     os.close(fd)
     try:
+        encoded_args = [
+            base64.b64encode(str(value).encode("utf-8")).decode("ascii")
+            for value in args
+        ]
+        argv_decoder = (
+            "import base64 as _base64\n"
+            "import sys as _sys\n"
+            "_sys.argv[1:] = [\n"
+            "    _base64.b64decode(value).decode('utf-8')\n"
+            "    for value in _sys.argv[1:]\n"
+            "]\n"
+        )
+        source_lines = source.splitlines(keepends=True)
+        future_end = next(
+            (
+                index + 1
+                for index, line in enumerate(source_lines)
+                if line.lstrip().startswith("from __future__ import")
+            ),
+            0,
+        )
+        source = "".join(source_lines[:future_end]) + argv_decoder + "".join(source_lines[future_end:])
         Path(script_path).write_text(source, encoding="utf-8")
-        output = subprocess.check_output([str(arcgis_python), script_path, *args])
+        output = subprocess.check_output([str(arcgis_python), script_path, *encoded_args])
         return output.decode("utf-8", "replace").strip()
     finally:
         try:
@@ -77,8 +100,9 @@ def sanitize_output_stem(area_id, preferred):
     if not isinstance(text, unicode):
         text = unicode(text)
     text = text.strip()
-    text = text.encode("ascii", "ignore").decode("ascii")
-    text = re.sub(r"[^A-Za-z0-9_-]+", "_", text).strip("_")
+    text = re.sub(ur'[<>:"/\\|?*\x00-\x1f]', u"_", text)
+    text = re.sub(ur"\s+", u"_", text)
+    text = re.sub(ur"_+", u"_", text).strip(u" ._")
     return text or ("region_%03d" % area_id)
 
 def web_mercator_to_lonlat(x, y):
@@ -378,6 +402,50 @@ print(out_tif)
     return out_dir / f"{output_base}_clipped.tif"
 
 
+def projected_geometry_wkt(
+    arcgis_python: Path,
+    boundary: Path,
+    clip_where: str = "",
+) -> str:
+    """Return the selected boundary geometry projected to Web Mercator once."""
+    script = r'''
+from __future__ import print_function
+import json
+import sys
+import arcpy
+
+boundary, clip_where = sys.argv[1:3]
+geometry = None
+layer_name = "geometry_wkt_layer"
+if clip_where:
+    if arcpy.Exists(layer_name):
+        arcpy.Delete_management(layer_name)
+    arcpy.MakeFeatureLayer_management(boundary, layer_name, clip_where)
+    cursor_source = layer_name
+else:
+    cursor_source = boundary
+cursor = arcpy.da.SearchCursor(cursor_source, ["SHAPE@"])
+for values in cursor:
+    current = values[0].projectAs(arcpy.SpatialReference(3857))
+    geometry = current if geometry is None else geometry.union(current)
+del cursor
+if clip_where and arcpy.Exists(layer_name):
+    arcpy.Delete_management(layer_name)
+if geometry is None:
+    raise RuntimeError("No boundary feature matched the clip expression: %s" % clip_where)
+print(json.dumps(geometry.WKT))
+'''
+    output = _run_temp_arcgis_script(
+        arcgis_python,
+        script,
+        [str(boundary), clip_where],
+        "region_geometry_wkt_",
+    )
+    import json
+
+    return json.loads(output.splitlines()[-1])
+
+
 def mosaic_to_whole(arcgis_python: Path, parts: list[Path], out_dir: Path, out_name: str) -> Path:
     script = r'''
 from __future__ import print_function
@@ -403,7 +471,7 @@ spatial_ref = arcpy.Describe(parts[0]).spatialReference
 arcpy.MosaicToNewRaster_management(
     parts,
     out_dir,
-    out_name,
+    temp_name,
     spatial_ref,
     "8_BIT_UNSIGNED",
     "",

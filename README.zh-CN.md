@@ -14,6 +14,8 @@
 
 这个项目最早来自甘肃县区影像下载流程，后来逐步整理成可复用的批处理工具。当前版本已经可以从“一个边界面数据源 + 一个输出目录”直接起步，自动生成估算 CSV、自动识别常见字段，并在重跑时复用共享瓦片缓存。
 
+仓库同时提供新疆的完整流水线入口：按 `Shapefile -> Wayback 瓦片 -> GeoTIFF -> 512x512 PNG` 顺序执行，默认断点续作，并把产品统一命名为 `编号_县区名`。例如 `1_天山区_5m_clipped.tif` 和 `XJ-1_天山区-0-5.png`，不再把 `r000/r001` 暴露给最终用户。
+
 **相关链接**
 
 - 项目地址：`https://github.com/Changsheng0727/batch-downloader`
@@ -44,12 +46,18 @@
 - 自动把大区域拆成更稳妥的内部块
 - 不加 `--redo` 时自动复用已完成的裁剪块
 - 下载线程复用 HTTP 会话，提高大批量抓取效率
+- 下载线程同时完成 JPEG 瓦片解码，主线程只按坐标写入画布，避免解码排队
+- 瓦片请求使用有界并发和流式写入，避免超大任务创建过多排队任务或一次性把响应读入内存
+- Wayback 返回 403 时会尝试兼容 URL 和空白瓦片参数，并进行退避重试，避免边缘空白瓦片或短时拒绝中断任务
 - 下载到的瓦片保留在 `work_dir\tile_cache` 共享缓存中，重跑任务和相邻区域可直接复用
 - 最终 GeoTIFF 只有在成功合并后才替换旧结果
 - ArcGIS 中间裁剪阶段关闭不必要的金字塔和统计信息
+- 临时 raw TIFF 不做 LZW 压缩，裁剪完成后立即删除；最终 clipped TIFF 仍使用 LZW
 - 可以直接从一个边界面要素类或 Shapefile 自动生成 `region_estimate.generated.csv`
 - 能自动识别 `PAC`、`XZQDM`、`NAME`、`ascii` 等常见字段
 - 能自动探测常见 Windows 安装位置下的 ArcGIS Python
+- 保留中文行政区名称，并支持为每个来源 Shapefile 添加稳定编号前缀
+- 提供一键执行下载、GeoTIFF 输出和 512x512 PNG 裁剪的 `imagery-pipeline` 命令
 
 处理流程：
 
@@ -137,6 +145,10 @@ notepad configs\gansu.local.json
   "resolution": 5.0,
   "wayback_id": "58924",
   "workers": 12,
+  "max_in_flight": 24,
+  "tile_retries": 5,
+  "connect_timeout": 10.0,
+  "read_timeout": 60.0,
   "max_tiles_per_chunk": 2000,
   "order": "largest-first",
   "status_csv_name": "download_status.csv",
@@ -155,7 +167,8 @@ notepad configs\gansu.local.json
 | `estimate_csv` | 是，除非已经提供 `boundary_source` | 已准备好的估算 CSV，包含区域范围、裁剪来源和输出命名信息 |
 | `id_field` | 否 | 数值型唯一 ID 字段；省略时自动识别 |
 | `name_field` | 否 | 显示名称字段；省略时自动识别 |
-| `ascii_field` | 否 | 输出文件名前缀字段；省略时自动识别，不可用时回退为 `region_001` 这种名字 |
+| `ascii_field` | 否 | 输出文件名字段；省略时自动识别，中文名称会保留 |
+| `output_prefix` | 否 | 输出名前缀，例如 `1`；最终结果为 `1_天山区_5m_clipped.tif` |
 | `out_dir` | 是 | 最终裁剪 GeoTIFF 输出目录 |
 | `work_dir` | 否 | 原始拼接结果、中间裁剪块、共享瓦片缓存和自动生成估算 CSV 的目录；默认是 `out_dir\_work` |
 | `reference_dir` | 否 | 可选，若提供则应包含 `web_mercator_aux_sphere.prj`；否则由 ArcPy 自动写入工作目录 |
@@ -163,6 +176,10 @@ notepad configs\gansu.local.json
 | `resolution` | 否 | 目标分辨率，默认 `5.0` 米/像素 |
 | `wayback_id` | 否 | Esri Wayback 影像版本，默认 `58924` |
 | `workers` | 否 | 下载并发数，默认 `12` |
+| `max_in_flight` | 否 | 同时提交的瓦片任务数，默认 `2 * workers`；应不小于 `workers` |
+| `tile_retries` | 否 | 单张瓦片失败后的最大尝试次数，默认 `5` |
+| `connect_timeout` | 否 | 建立瓦片连接的超时秒数，默认 `10` |
+| `read_timeout` | 否 | 等待瓦片数据的超时秒数，默认 `60` |
 | `max_tiles_per_chunk` | 否 | 每个内部块允许的最大瓦片数 |
 | `order` | 否 | 处理顺序，可选 `id` 或 `largest-first` |
 | `refresh_estimates` | 否 | 运行前强制重建自动生成的估算 CSV |
@@ -175,6 +192,55 @@ notepad configs\gansu.local.json
 <p align="right">(<a href="#readme-top">回到顶部</a>)</p>
 
 ## 使用方法
+
+### 新疆一键流水线
+
+安装项目后，下面的命令会处理 `新疆_下载` 中指定的来源文件；下载和裁剪都可以中断后再次运行，已完成的 TIFF/PNG 会自动跳过：
+
+```powershell
+imagery-pipeline `
+  --boundary-dir E:\postGraduationProject\xinjiang\新疆_下载 `
+  --output-root E:\postGraduationProject\xinjiang\xinjiang_products `
+  --sources 1,2,3,4,8-9,10-15 `
+  --proxy http://127.0.0.1:7900 `
+  --workers 12 --max-in-flight 24
+```
+
+默认产物结构：
+
+```text
+xinjiang_products/
+  tiffs/
+    1_天山区_5m_clipped.tif
+    1_沙依巴克区_5m_clipped.tif
+  tiles_512/
+    1_天山区/
+      XJ-1_天山区-0-5.png
+      tiles_manifest.json
+  work/
+    1/region_estimate.generated.csv
+    1/tile_cache/
+  pipeline_summary.json
+```
+
+只裁剪已有 TIFF：
+
+```powershell
+imagery-pipeline --phase crop `
+  --output-root E:\postGraduationProject\xinjiang\xinjiang_products `
+  --tiff-dir E:\postGraduationProject\xinjiang\xinjiang_products\tiffs
+```
+
+旧版本 `xj_1_r001_5m_clipped.tif` 需要改成产品名时，显式执行迁移；程序会同时移动 `.tfw/.prj/.aux.xml/.xml` 伴随文件，不覆盖已存在的新文件：
+
+```powershell
+imagery-pipeline --phase crop --migrate-legacy `
+  --boundary-dir E:\postGraduationProject\xinjiang\新疆_下载 `
+  --output-root E:\postGraduationProject\xinjiang\xinjiang_products `
+  --tiff-dir E:\postGraduationProject\xinjiang\imagery_xj_last15
+```
+
+只改名、不触碰 PNG：加上 `--migrate-only`。
 
 运行配置中的全部区域：
 
@@ -198,6 +264,12 @@ python -m gansu_downloader.cli --config configs\gansu.local.json --dry-run
 
 ```powershell
 python -m gansu_downloader.cli --config configs\gansu.local.json --areas 1,11,18
+```
+
+调整下载并发（遇到服务端限流或连接错误时可降低并发）：
+
+```powershell
+python -m gansu_downloader.cli --config configs\gansu.local.json --workers 16 --max-in-flight 32
 ```
 
 运行一个 ID 范围：
@@ -269,6 +341,8 @@ batch-downloader/
     settings.py    # 配置默认值与 ArcGIS Python 自动探测
     status.py      # 状态 CSV 写入
     tiles.py       # 瓦片坐标、下载、拼接
+    crop.py        # 有界 PNG 并行编码与 512x512 裁剪
+    workflow.py    # 下载 -> TIFF -> PNG 的一键编排入口
   tests/
     test_arcgis.py
     test_estimates.py
@@ -285,6 +359,8 @@ batch-downloader/
 - 不要把下载生成的栅格结果或临时 GIS 输出提交到 Git。
 - `work_dir\tile_cache` 下的共享瓦片缓存默认会保留；如果想回收空间或强制冷启动下载，可以手动删除。
 - 包名仍然保留 `gansu`，主要是为了兼容更早的生产脚本。
+- `imagery-pipeline` 会为每个来源 Shapefile 使用独立工作目录，缓存和估算文件不会互相覆盖。
+- Wayback 请求使用浏览器式 User-Agent；遇到 403/429/5xx 会按兼容 URL、退避和自适应并发策略重试。
 
 <p align="right">(<a href="#readme-top">回到顶部</a>)</p>
 

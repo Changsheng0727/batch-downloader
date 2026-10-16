@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from gansu_downloader.estimates import parse_areas, sanitize_output_stem, split_area
+from gansu_downloader.estimates import compose_output_stem, parse_areas, sanitize_output_stem, split_area
 from gansu_downloader.settings import default_generated_estimate_csv, default_tile_cache_dir, default_work_dir
 from gansu_downloader.tiles import target_zoom
 
@@ -30,8 +30,12 @@ def test_sanitize_output_stem_normalizes_ascii_text():
     assert sanitize_output_stem(7, "Min Qin County") == "Min_Qin_County"
 
 
-def test_sanitize_output_stem_falls_back_for_non_ascii_text():
-    assert sanitize_output_stem(48, "\u6c11\u52e4\u53bf") == "region_048"
+def test_sanitize_output_stem_preserves_chinese_text():
+    assert sanitize_output_stem(48, "\u6c11\u52e4\u53bf") == "\u6c11\u52e4\u53bf"
+
+
+def test_compose_output_stem_adds_source_prefix():
+    assert compose_output_stem(650102, "\u5929\u5c71\u533a", "1") == "1_\u5929\u5c71\u533a"
 
 
 def test_default_work_dir_and_generated_estimate_path():

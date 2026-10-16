@@ -39,14 +39,26 @@ This project started from a real Gansu county imagery workflow, then grew into a
 
 This repository is built for long-running remote-sensing download jobs where a small one-off script stops being enough.
 
+For multi-record regional datasets such as Xinjiang, the repository also ships
+`imagery-pipeline`, a resumable `Shapefile -> Wayback tiles -> GeoTIFF ->
+512x512 PNG` workflow. Product names retain the source prefix and the DBF
+administrative name, for example `1_天山区_5m_clipped.tif`.
+
 What it already does well:
 
 - Splits large regions into safer internal chunks.
 - Reuses completed clipped chunks unless `--redo` is set.
 - Reuses HTTP sessions per worker thread for better throughput.
+- Worker threads decode JPEG tiles while the main thread places them by coordinate, avoiding a serial decode queue.
+- Uses bounded tile-task submission and streamed responses to avoid a Future per tile and buffering full responses in memory.
+- On Wayback 403 responses, tries compatible URL and blank-tile variants before backing off and retrying transient refusals.
+- Probes Wayback connectivity before downloading and detects environment/Windows proxies; `--proxy` overrides detection.
+- Adapts active request concurrency to recent 403, 429, 5xx, and connection failures, then recovers gradually after stable responses.
+- Reports cache hits, downloaded bytes, HTTP status counts, retries, and average request latency.
 - Persists a shared tile cache under `work_dir\tile_cache` so reruns and neighboring regions can reuse downloaded tiles.
 - Replaces final GeoTIFF outputs only after a successful merge.
 - Disables unnecessary ArcGIS raster pyramids and statistics during intermediate clipping work.
+- Writes short-lived raw TIFF chunks without LZW; final clipped TIFFs remain LZW-compressed.
 - Can run directly from one polygon boundary dataset and auto-build `region_estimate.generated.csv`.
 - Auto-detects common fields such as `PAC`, `XZQDM`, `NAME`, and `ascii` when possible.
 - Auto-detects ArcGIS Python from common Windows install paths.
@@ -134,9 +146,16 @@ Example config:
 {
   "boundary_source": "CHANGE_ME/path/to/county_boundaries.shp",
   "out_dir": "CHANGE_ME/path/to/final_geotiffs",
+  "output_prefix": null,
   "resolution": 5.0,
   "wayback_id": "58924",
   "workers": 12,
+  "max_in_flight": 24,
+  "tile_retries": 5,
+  "connect_timeout": 10.0,
+  "read_timeout": 60.0,
+  "proxy_url": null,
+  "adaptive_concurrency": true,
   "max_tiles_per_chunk": 2000,
   "order": "largest-first",
   "status_csv_name": "download_status.csv",
@@ -155,7 +174,8 @@ Important fields:
 | `estimate_csv` | Yes, unless `boundary_source` is provided | Existing estimate CSV with region bounds, clip source, and output naming fields |
 | `id_field` | No | Numeric unique ID field; auto-detected when omitted |
 | `name_field` | No | Display name field; auto-detected when omitted |
-| `ascii_field` | No | Output filename stem field; auto-detected when omitted, then falls back to `region_001` style names |
+| `ascii_field` | No | Output filename stem field; auto-detected when omitted and preserves Unicode names |
+| `output_prefix` | No | Stable prefix placed before the name, for example `1` -> `1_天山区_5m_clipped.tif` |
 | `out_dir` | Yes | Directory for final clipped GeoTIFF outputs |
 | `work_dir` | No | Directory for raw mosaics, clipped parts, shared tile cache, and generated estimate CSV; defaults to `out_dir\_work` |
 | `reference_dir` | No | Optional directory containing `web_mercator_aux_sphere.prj`; otherwise ArcPy writes it into the work directory |
@@ -163,6 +183,12 @@ Important fields:
 | `resolution` | No | Target meters per pixel; default `5.0` |
 | `wayback_id` | No | Esri Wayback imagery version; default `58924` |
 | `workers` | No | Concurrent tile download workers; default `12` |
+| `max_in_flight` | No | Maximum submitted tile tasks; defaults to `2 * workers` and should be at least `workers` |
+| `tile_retries` | No | Maximum attempts per tile; default `5` |
+| `connect_timeout` | No | Connection timeout in seconds; default `10` |
+| `read_timeout` | No | Tile read timeout in seconds; default `60` |
+| `proxy_url` | No | HTTP proxy URL; environment variables and the Windows system proxy are detected when omitted |
+| `adaptive_concurrency` | No | Dynamically reduce active requests on failures and recover gradually; default `true` |
 | `max_tiles_per_chunk` | No | Maximum tiles per internal chunk |
 | `order` | No | Processing order: `id` or `largest-first` |
 | `refresh_estimates` | No | Rebuild the generated estimate CSV before running |
@@ -175,6 +201,23 @@ If you use `boundary_source`, the generated estimate CSV is written to `work_dir
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
 ## Usage
+
+Run the complete Xinjiang workflow:
+
+```powershell
+imagery-pipeline `
+  --boundary-dir E:\postGraduationProject\xinjiang\新疆_下载 `
+  --output-root E:\postGraduationProject\xinjiang\xinjiang_products `
+  --sources 1,2,3,4,8-9,10-15 `
+  --proxy http://127.0.0.1:7900 `
+  --workers 12 --max-in-flight 24
+```
+
+Run only the PNG stage for existing TIFFs:
+
+```powershell
+imagery-pipeline --phase crop --output-root D:\imagery\products --tiff-dir D:\imagery\tiffs
+```
 
 Run all configured regions:
 
@@ -205,6 +248,20 @@ Run an ID range:
 ```powershell
 python -m gansu_downloader.cli --config configs\gansu.local.json --areas 1-10
 ```
+
+Set the concurrency ceiling. The downloader starts with at most 8 active requests, reduces on failures, and cautiously recovers:
+
+```powershell
+python -m gansu_downloader.cli --config configs\gansu.local.json --workers 12 --max-in-flight 24
+```
+
+Specify a proxy explicitly:
+
+```powershell
+python -m gansu_downloader.cli --config configs\gansu.local.json --proxy http://127.0.0.1:7900
+```
+
+Pass `--no-adaptive-concurrency` to keep concurrency fixed.
 
 Force a rebuild:
 
@@ -269,6 +326,8 @@ batch-downloader/
     settings.py    # Config defaults and ArcGIS Python detection
     status.py      # Status CSV writer
     tiles.py       # Tile math, HTTP download, chunk mosaic
+    crop.py        # Bounded parallel PNG encoding and 512x512 crops
+    workflow.py    # One-command download -> TIFF -> PNG orchestration
   tests/
     test_arcgis.py
     test_estimates.py

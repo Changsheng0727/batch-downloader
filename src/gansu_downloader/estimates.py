@@ -3,7 +3,20 @@ from __future__ import annotations
 import csv
 import math
 import re
+import unicodedata
 from pathlib import Path
+
+
+_INVALID_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_WHITESPACE = re.compile(r"\s+")
+_WINDOWS_RESERVED_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{index}" for index in range(1, 10)),
+    *(f"LPT{index}" for index in range(1, 10)),
+}
 
 
 def parse_areas(text: str | None) -> set[int] | None:
@@ -39,10 +52,27 @@ def load_estimates(path: Path, selected: set[int] | None = None) -> list[dict[st
 
 
 def sanitize_output_stem(area_id: int, preferred: object | None) -> str:
-    text = str(preferred or "").strip()
-    text = text.encode("ascii", "ignore").decode("ascii")
-    text = re.sub(r"[^A-Za-z0-9_-]+", "_", text).strip("_")
+    """Return a Windows-safe, human-readable output name.
+
+    Chinese county names are intentionally retained.  The old implementation
+    removed every non-ASCII character, which turned ``天山区`` into an
+    unusable ``region_001`` fallback and made the TIFF/PNG products lose the
+    source administrative name.
+    """
+    text = unicodedata.normalize("NFC", str(preferred or "").strip())
+    text = _INVALID_FILENAME_CHARS.sub("_", text)
+    text = _WHITESPACE.sub("_", text)
+    text = re.sub(r"_+", "_", text).strip(" ._")
+    if text.upper() in _WINDOWS_RESERVED_NAMES:
+        text = f"_{text}"
     return text or f"region_{area_id:03d}"
+
+
+def compose_output_stem(area_id: int, preferred: object | None, prefix: object | None = None) -> str:
+    """Compose the stable product stem used by TIFFs, manifests, and PNGs."""
+    name = sanitize_output_stem(area_id, preferred)
+    prefix_text = sanitize_output_stem(0, prefix) if prefix not in (None, "") else ""
+    return f"{prefix_text}_{name}" if prefix_text else name
 
 
 def split_area(row: dict[str, object], max_tiles: int) -> list[tuple[int, int, int, int]]:

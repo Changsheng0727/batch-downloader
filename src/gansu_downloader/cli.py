@@ -69,6 +69,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--id-field", help="Unique numeric ID field in the boundary source. Auto-detected when omitted.")
     parser.add_argument("--name-field", help="Display name field in the boundary source. Auto-detected when omitted.")
     parser.add_argument("--ascii-field", help="Field used for output filename stems. Auto-detected when omitted.")
+    parser.add_argument(
+        "--output-prefix",
+        help="Optional stable prefix placed before each product name, e.g. 1 -> 1_天山区.",
+    )
     parser.add_argument("--reference-dir", type=Path)
     parser.add_argument("--qinghai-reference-dir", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--arcgis-python", type=Path)
@@ -76,6 +80,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--resolution", type=float)
     parser.add_argument("--wayback-id")
     parser.add_argument("--workers", type=int)
+    parser.add_argument("--max-in-flight", type=int, help="Maximum submitted tile requests; defaults to 2 * workers.")
+    parser.add_argument("--tile-retries", type=int)
+    parser.add_argument("--connect-timeout", type=float)
+    parser.add_argument("--read-timeout", type=float)
+    parser.add_argument("--proxy", help="HTTP proxy URL; auto-detects environment/Windows proxy by default.")
+    parser.add_argument(
+        "--adaptive-concurrency",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Reduce active tile requests on HTTP 403/429 and cautiously increase after stable responses.",
+    )
     parser.add_argument("--max-tiles-per-chunk", type=int)
     parser.add_argument("--order", choices=["id", "largest-first"])
     parser.add_argument("--status-csv-name")
@@ -83,6 +98,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--keep-parts", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--refresh-estimates", action="store_true", help="Rebuild the estimate CSV from the boundary source before running.")
+    parser.add_argument(
+        "--raster-engine",
+        choices=["auto", "arcgis", "rasterio"],
+        help="Raster clipping/mosaic engine; auto uses Rasterio when installed and falls back to ArcGIS.",
+    )
     return parser
 
 
@@ -104,12 +124,31 @@ def main() -> None:
         id_field=string_setting(args.id_field, config, "id_field"),
         name_field=string_setting(args.name_field, config, "name_field"),
         ascii_field=string_setting(args.ascii_field, config, "ascii_field"),
+        output_prefix=args.output_prefix or string_setting(None, config, "output_prefix"),
         reference_dir=reference_dir_setting(parser, args, config),
         arcgis_python=arcgis_python_setting(parser, args, config),
         areas=args.areas or str(config.get("areas", "") or ""),
         resolution=args.resolution if args.resolution is not None else float(config.get("resolution", 5.0)),
         wayback_id=args.wayback_id or str(config.get("wayback_id", "58924")),
         workers=args.workers if args.workers is not None else int(config.get("workers", 12)),
+        max_in_flight=(
+            args.max_in_flight
+            if args.max_in_flight is not None
+            else int(config["max_in_flight"]) if config.get("max_in_flight") is not None else None
+        ),
+        tile_retries=args.tile_retries if args.tile_retries is not None else int(config.get("tile_retries", 5)),
+        connect_timeout=(
+            args.connect_timeout if args.connect_timeout is not None else float(config.get("connect_timeout", 10.0))
+        ),
+        read_timeout=(
+            args.read_timeout if args.read_timeout is not None else float(config.get("read_timeout", 60.0))
+        ),
+        proxy_url=args.proxy or string_setting(None, config, "proxy_url"),
+        adaptive_concurrency=(
+            args.adaptive_concurrency
+            if args.adaptive_concurrency is not None
+            else bool(config.get("adaptive_concurrency", True))
+        ),
         max_tiles_per_chunk=(
             args.max_tiles_per_chunk
             if args.max_tiles_per_chunk is not None
@@ -121,6 +160,7 @@ def main() -> None:
         keep_parts=args.keep_parts or bool(config.get("keep_parts", False)),
         dry_run=args.dry_run or bool(config.get("dry_run", False)),
         refresh_estimates=args.refresh_estimates or bool(config.get("refresh_estimates", False)),
+        raster_engine=args.raster_engine or str(config.get("raster_engine", "auto")),
     )
     run_batch(options)
 
