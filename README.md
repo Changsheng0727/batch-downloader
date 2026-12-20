@@ -399,3 +399,11 @@ If you plan to distribute or open-source the project more broadly, adding an exp
 - ArcGIS / ArcPy production workflows used in earlier Gansu county imagery processing
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+
+## License
+
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
+This project is licensed under the MIT + NO CLAUDE License (MITNC-1.0). See [LICENSE](LICENSE) for details.
+
